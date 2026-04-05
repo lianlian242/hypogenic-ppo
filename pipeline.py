@@ -9,10 +9,11 @@ from hypogenic.LLM_wrapper import (
     LLMWrapper,
     llm_wrapper_register,
 )
-from hypogenic.algorithm.update import DefaultUpdate
+from hypogenic.algorithm.update import DefaultUpdate, PPOUpdate
 from hypogenic.algorithm.replace import DefaultReplace, Replace
 from hypogenic.algorithm.inference import Inference, DefaultInference
 from hypogenic.algorithm.generation import DefaultGeneration
+from hypogenic.algorithm.update.policy import TriggerPolicyNet, TriggerPolicyAdapter
 from hypogenic.prompt import BasePrompt
 from hypogenic.logger_config import LoggerConfig
 from hypogenic.algorithm.summary_information import (
@@ -100,7 +101,15 @@ parser.add_argument("--max_refine", type=int, default=6)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--use_ood", action="store_true", default=False, help="Use out-of-distribution data for testing")
 
+parser.add_argument("--use_ppo_update", action="store_true", default=False)
+parser.add_argument("--use_ppo_trigger", action="store_true", default=False)
+parser.add_argument("--use_ppo_alpha", action="store_true", default=False)
+parser.add_argument("--use_ppo_bank_size", action="store_true", default=False)
+parser.add_argument("--save_state_trace", action="store_true", default=False)
+
 args = parser.parse_args()
+
+
 
 multihyp = args.multihyp
 use_val = args.use_val
@@ -333,7 +342,10 @@ def with_paper(task_name, api, model_name):
 
 
 def original_hypogenic(task_name, api, model_name):
-    output_folder = f"./results/{task_name}/{model_name}/hyp_{max_num_hypotheses}/"
+    if args.use_ppo_update:
+        output_folder = f"./results/{task_name}/{model_name}/hyp_{max_num_hypotheses}_ppo/"
+    else:
+        output_folder = f"./results/{task_name}/{model_name}/hyp_{max_num_hypotheses}/"
 
     os.makedirs(output_folder, exist_ok=True)
 
@@ -349,19 +361,73 @@ def original_hypogenic(task_name, api, model_name):
     inference_class = DefaultInference(api, prompt_class, train_data, task)
     generation_class = DefaultGeneration(api, prompt_class, inference_class, task)
 
-    update_class = DefaultUpdate(
-        generation_class=generation_class,
-        inference_class=inference_class,
-        replace_class=DefaultReplace(max_num_hypotheses),
-        save_path=output_folder,
-        num_init=num_init,
-        k=k,
-        alpha=alpha,
-        update_batch_size=update_batch_size,
-        update_hypotheses_per_batch=update_hypotheses_per_batch,
-        num_hypotheses_to_update=num_hypotheses_to_update,
-        save_every_n_examples=save_every_10_examples,
-    )
+    class DummyPolicy:
+        def act(self, state):
+            num_wrong = state["num_wrong_hypotheses"]
+            wrong_bank = state["wrong_bank_size"]
+            progress = state["progress"]
+            avg_reward = state["avg_reward"]
+            best_reward = state["best_reward"]
+
+            should_trigger = (
+                (num_wrong >= 6 and wrong_bank >= 2)
+                or (num_wrong >= 5 and progress >= 0.5 and avg_reward < 0.65)
+                or (num_wrong >= 7 and best_reward < 1.0)
+            )
+
+            return {
+                "trigger_generation": 1 if should_trigger else 0
+            }
+
+    policy = None
+
+    if args.use_ppo_update and args.use_ppo_trigger:
+        trained_policy_path = (
+            f"./results/{task_name}/{model_name}/hyp_{max_num_hypotheses}_ppo/"
+            f"trained_policy/trigger_policy.pt"
+        )
+
+        if os.path.exists(trained_policy_path):
+            print(f"Loading trained policy from: {trained_policy_path}")
+            model = TriggerPolicyNet.load(trained_policy_path, device="cpu")
+            policy = TriggerPolicyAdapter(model, device="cpu", deterministic=True)
+        else:
+            print("Trained policy not found, falling back to DummyPolicy.")
+            policy = DummyPolicy()
+
+    if args.use_ppo_update:
+        update_class = PPOUpdate(
+            generation_class=generation_class,
+            inference_class=inference_class,
+            replace_class=DefaultReplace(max_num_hypotheses),
+            save_path=output_folder,
+            num_init=num_init,
+            k=k,
+            alpha=alpha,
+            update_batch_size=update_batch_size,
+            update_hypotheses_per_batch=update_hypotheses_per_batch,
+            num_hypotheses_to_update=num_hypotheses_to_update,
+            save_every_n_examples=save_every_10_examples,
+            policy=policy,
+            use_ppo_trigger=args.use_ppo_trigger,
+            use_ppo_alpha=args.use_ppo_alpha,
+            use_ppo_bank_size=args.use_ppo_bank_size,
+            save_state_trace=args.save_state_trace,
+        )
+    else:
+        update_class = DefaultUpdate(
+            generation_class=generation_class,
+            inference_class=inference_class,
+            replace_class=DefaultReplace(max_num_hypotheses),
+            save_path=output_folder,
+            num_init=num_init,
+            k=k,
+            alpha=alpha,
+            update_batch_size=update_batch_size,
+            update_hypotheses_per_batch=update_hypotheses_per_batch,
+            num_hypotheses_to_update=num_hypotheses_to_update,
+            save_every_n_examples=save_every_10_examples,
+        )
 
     hypotheses_bank = {}
     hypotheses_bank = update_class.batched_initialize_hypotheses(
@@ -373,12 +439,14 @@ def original_hypogenic(task_name, api, model_name):
         max_tokens=max_tokens,
         max_concurrent=64,
     )
+
     update_class.save_to_json(
         hypotheses_bank,
         sample=num_init,
         seed=seed,
         epoch=0,
     )
+
     for epoch in range(1):
         hypotheses_bank = update_class.update(
             current_epoch=epoch,
@@ -1010,32 +1078,53 @@ if __name__ == "__main__":
         logger.info("=-=-=-=-=-=-=-=-=-=-=-=Original HypoGeniC=-=-=-=-=-=-=-=-=-=-=-=")
         if DO_TRAIN:
             original_hypogenic(task_name=task_name, api=api, model_name=model_name)
-        
-        method_name = "hypogenic_no_update"
-        methods_run.append(method_name)
-        logger.info("=-=-=-=-=-=-=-=-=-=-=-=No Update=-=-=-=-=-=-=-=-=-=-=-=")
-        results = get_res(
-            f"results/{task_name}/{model_name}/hyp_{max_num_hypotheses}/hypotheses_training_sample_10_seed_{seed}_epoch_0.json",
-            task_name=task_name,
-            api=api,
-            model_name=model_name,
-            use_val=use_val,
-            multihyp=multihyp,
-        )
-        save_method_results(method_name, results, task_name, model_name, seed, use_ood=use_ood)
 
-        method_name = "hypogenic"
-        methods_run.append(method_name)
-        logger.info("=-=-=-=-=-=-=-=-=-=-=-=With Update=-=-=-=-=-=-=-=-=-=-=-=")
+        if args.use_ppo_update:
+            hyp_folder = f"hyp_{max_num_hypotheses}_ppo"
+            method_name_no_update = "hypogenic_ppo_no_update"
+            method_name_update = "hypogenic_ppo"
+        else:
+            hyp_folder = f"hyp_{max_num_hypotheses}"
+            method_name_no_update = "hypogenic_no_update"
+            method_name_update = "hypogenic"
+
+        logger.info("=-=-=-=-=-=-=-=-=-=-=-=No Update=-=-=-=-=-=-=-=-=-=-=-=")
+        methods_run.append(method_name_no_update)
         results = get_res(
-            f"results/{task_name}/{model_name}/hyp_{max_num_hypotheses}/hypotheses_training_sample_final_seed_{seed}_epoch_0.json",
+            f"results/{task_name}/{model_name}/{hyp_folder}/hypotheses_training_sample_10_seed_{seed}_epoch_0.json",
             task_name=task_name,
             api=api,
             model_name=model_name,
             use_val=use_val,
             multihyp=multihyp,
         )
-        save_method_results(method_name, results, task_name, model_name, seed, use_ood=use_ood)
+        save_method_results(
+            method_name_no_update,
+            results,
+            task_name,
+            model_name,
+            seed,
+            use_ood=use_ood,
+        )
+
+        logger.info("=-=-=-=-=-=-=-=-=-=-=-=With Update=-=-=-=-=-=-=-=-=-=-=-=")
+        methods_run.append(method_name_update)
+        results = get_res(
+            f"results/{task_name}/{model_name}/{hyp_folder}/hypotheses_training_sample_final_seed_{seed}_epoch_0.json",
+            task_name=task_name,
+            api=api,
+            model_name=model_name,
+            use_val=use_val,
+            multihyp=multihyp,
+        )
+        save_method_results(
+            method_name_update,
+            results,
+            task_name,
+            model_name,
+            seed,
+            use_ood=use_ood,
+        )
 
     if args.run_hyporefine:
         logger.info("=-=-=-=-=-=-=-=-=-=-=-=HypoRefine=-=-=-=-=-=-=-=-=-=-=-=")
